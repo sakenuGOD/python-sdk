@@ -6,7 +6,8 @@ import asyncio
 import json
 
 import mcp.server.stdio
-from mcp import types
+import mcp.types as types
+from mcp import MCPError
 from mcp.server import Server, ServerRequestContext
 
 
@@ -56,7 +57,7 @@ async def handle_call_tool(ctx: ServerRequestContext, params: types.CallToolRequ
             structured_content=weather_data,
         )
 
-    raise ValueError(f"Unknown tool: {params.name}")
+    raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown tool: {params.name}")
 
 
 server = Server(

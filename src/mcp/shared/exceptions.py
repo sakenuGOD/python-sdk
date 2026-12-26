@@ -2,7 +2,18 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from mcp.types import URL_ELICITATION_REQUIRED, ElicitRequestURLParams, ErrorData, JSONRPCError
+from mcp_types import INVALID_REQUEST, URL_ELICITATION_REQUIRED, ElicitRequestURLParams, ErrorData, JSONRPCError
+
+
+class MCPDeprecationWarning(UserWarning):
+    """A custom deprecation warning for the MCP SDK.
+
+    Unlike the built-in `DeprecationWarning`, this inherits from `UserWarning` so
+    it is shown by default, helping users discover deprecated features without
+    enabling warnings explicitly.
+
+    Reference: https://sethmlarson.dev/deprecations-via-warnings-dont-work-for-python-libraries
+    """
 
 
 class MCPError(Exception):
@@ -27,7 +38,7 @@ class MCPError(Exception):
 
     @property
     def data(self) -> Any:
-        return self.error.data  # pragma: no cover
+        return self.error.data
 
     @classmethod
     def from_jsonrpc_error(cls, error: JSONRPCError) -> MCPError:
@@ -41,19 +52,51 @@ class MCPError(Exception):
         return self.message
 
 
-class StatelessModeNotSupported(RuntimeError):
-    """Raised when attempting to use a method that is not supported in stateless mode.
+class RequestTimeoutError(MCPError):
+    """Raised when a request's read timeout elapses before its response arrives.
 
-    Server-to-client requests (sampling, elicitation, list_roots) are not
-    supported in stateless HTTP mode because there is no persistent connection
-    for bidirectional communication.
+    The peer may still have acted on the request. The code is `REQUEST_TIMEOUT`;
+    an error response from the peer with that code is a plain `MCPError`.
+    """
+
+
+class ConnectionClosedError(MCPError):
+    """Raised when the connection, or the stream carrying a response, closes before the response arrives.
+
+    The peer may still have acted on the request. The code is `CONNECTION_CLOSED`;
+    an error response from the peer with that code is a plain `MCPError`.
+
+    Over Streamable HTTP, by default, a request only raises this if its response had started streaming (SSE).
+    For any other network error, the `async with` block raises the `httpx2` error in an `ExceptionGroup`.
+    With `keep_open_on_network_error=True` the request raises `ConnectionClosedError` in both cases,
+    with any `httpx2` error as its `__cause__`.
+    """
+
+
+class SessionNotFoundError(MCPError):
+    """Raised when a Streamable HTTP server returns HTTP 404 for a request that has a session ID.
+
+    The server no longer has the session, so connect again to start a new one.
+    Only protocol versions before 2026-07-28 have sessions.
+    The code and message vary from server to server.
+    """
+
+
+class NoBackChannelError(MCPError):
+    """Raised when a server-initiated request has no channel that can deliver it.
+
+    Raised by `DispatchContext.send_raw_request` when its request-scoped channel
+    reports `TransportContext.can_send_request` as `False` (the cases are
+    documented on that field), and by a connection's standalone channel when it
+    has none; serializes to an `INVALID_REQUEST` error response.
     """
 
     def __init__(self, method: str):
         super().__init__(
-            f"Cannot use {method} in stateless HTTP mode. "
-            "Stateless mode does not support server-to-client requests. "
-            "Use stateful mode (stateless_http=False) to enable this feature."
+            code=INVALID_REQUEST,
+            message=(
+                f"Cannot send {method!r}: this transport context has no back-channel for server-initiated requests."
+            ),
         )
         self.method = method
 

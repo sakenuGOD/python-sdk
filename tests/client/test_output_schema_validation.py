@@ -1,11 +1,9 @@
 import logging
+from pathlib import Path
 from typing import Any
 
 import pytest
-
-from mcp import Client
-from mcp.server import Server, ServerRequestContext
-from mcp.types import (
+from mcp_types import (
     CallToolRequestParams,
     CallToolResult,
     ListToolsResult,
@@ -13,6 +11,10 @@ from mcp.types import (
     TextContent,
     Tool,
 )
+from referencing.exceptions import Unresolvable
+
+from mcp import Client
+from mcp.server import Server, ServerRequestContext
 
 
 def _make_server(
@@ -163,3 +165,87 @@ async def test_tool_not_listed_warning(caplog: pytest.LogCaptureFixture):
         assert result.is_error is False
 
         assert "Tool mystery_tool not listed" in caplog.text
+
+
+# jsonschema's fallback retriever emits this DeprecationWarning; keep it a plain warning so the
+# assertions below decide the outcome rather than the suite's warnings-as-errors filter.
+@pytest.mark.filterwarnings("default:Automatically retrieving remote references:DeprecationWarning")
+@pytest.mark.anyio
+async def test_output_schema_ref_outside_the_document_is_rejected(tmp_path: Path):
+    """A `$ref` to a URI outside the output schema is not resolved, and a result whose validation
+    reaches one fails as an invalid schema (spec `$ref` resolution; applying it to `file:` URIs too
+    is SDK-defined)."""
+    target = tmp_path / "schema.json"
+    target.write_text("{}", encoding="utf-8")
+    server = _make_server(
+        tools=[Tool(name="probe", input_schema={"type": "object"}, output_schema={"$ref": target.as_uri()})],
+        structured_content={"v": 1},
+    )
+
+    async with Client(server) as client:
+        with pytest.raises(RuntimeError) as exc_info:
+            await client.call_tool("probe", {})
+    # SDK-authored prefix only; the tail is `referencing`'s text.
+    assert str(exc_info.value).startswith("Invalid schema for tool probe: ")
+    assert isinstance(exc_info.value.__cause__, Unresolvable)
+
+
+_GET_ORDER = Tool(
+    name="get_order",
+    input_schema={"type": "object"},
+    output_schema={"type": "object", "properties": {"status": {"enum": ["placed", "shipped"]}}},
+)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_a_result_that_breaks_its_schema_is_returned_when_validation_is_off(mode: str) -> None:
+    """SDK-defined: `validate_tool_results=False` skips the check even when the client already has the schema."""
+    order = {"status": "refunded"}
+    server = _make_server(tools=[_GET_ORDER], structured_content=order)
+
+    async with Client(server, mode=mode, validate_tool_results=False) as client:
+        await client.list_tools()
+        result = await client.call_tool("get_order")
+
+    assert result.structured_content == order
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+@pytest.mark.parametrize(("validate", "expected"), [(True, ["tools/call", "tools/list"]), (False, ["tools/call"])])
+async def test_calling_an_unlisted_tool_fetches_its_schema_only_when_validation_is_on(
+    mode: str, validate: bool, expected: list[str]
+) -> None:
+    """SDK-defined: turning validation off also drops the `tools/list` request that serves it."""
+    received: list[str] = []
+
+    async def on_list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:
+        received.append(ctx.method)
+        return ListToolsResult(tools=[_GET_ORDER])
+
+    async def on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
+        assert params.name == "get_order"
+        received.append(ctx.method)
+        return CallToolResult(content=[], structured_content={"status": "shipped"})
+
+    server = Server("test-server", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+
+    async with Client(server, mode=mode, validate_tool_results=validate) as client:
+        await client.call_tool("get_order")
+
+    assert received == expected
+
+
+@pytest.mark.anyio
+async def test_a_result_can_still_be_validated_explicitly_when_validation_is_off() -> None:
+    """SDK-defined: the option only affects `call_tool`, so `validate_tool_result` still rejects a bad result."""
+    server = _make_server(tools=[_GET_ORDER], structured_content={"status": "refunded"})
+
+    async with Client(server, validate_tool_results=False) as client:
+        result = await client.call_tool("get_order")
+        with pytest.raises(RuntimeError) as exc_info:
+            await client.session.validate_tool_result("get_order", result)
+
+    # SDK-authored prefix only; the tail is `jsonschema`'s text.
+    assert str(exc_info.value).startswith("Invalid structured content returned by tool get_order: ")

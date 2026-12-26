@@ -1,11 +1,14 @@
+import asyncio
 import contextlib
+from collections.abc import AsyncIterator, Awaitable, Callable
 from unittest import mock
 
-import httpx
+import anyio
+import httpx2
+import mcp_types as types
 import pytest
 
 import mcp
-from mcp import types
 from mcp.client.session_group import (
     ClientSessionGroup,
     ClientSessionParameters,
@@ -13,7 +16,9 @@ from mcp.client.session_group import (
     StreamableHttpParameters,
 )
 from mcp.client.stdio import StdioServerParameters
-from mcp.shared.exceptions import MCPError
+from mcp.server import MCPServer
+from mcp.shared.exceptions import ConnectionClosedError, MCPError
+from tests.interaction.transports import StreamingASGITransport
 
 
 @pytest.fixture
@@ -82,8 +87,25 @@ async def test_client_session_group_call_tool():
         arguments={"name": "value1", "args": {}},
         read_timeout_seconds=None,
         progress_callback=None,
+        input_responses=None,
+        request_state=None,
         meta=None,
+        allow_input_required=False,
     )
+
+
+@pytest.mark.anyio
+async def test_client_session_group_call_tool_forwards_allow_input_required():
+    mock_session = mock.AsyncMock()
+    mcp_session_group = ClientSessionGroup()
+    mcp_session_group._tools = {"my_tool": types.Tool(name="my_tool", input_schema={})}
+    mcp_session_group._tool_to_session = {"my_tool": mock_session}
+    mock_session.call_tool.return_value = types.InputRequiredResult(request_state="s")
+
+    result = await mcp_session_group.call_tool(name="my_tool", arguments={}, allow_input_required=True)
+    assert isinstance(result, types.InputRequiredResult)
+    assert result.request_state == "s"
+    assert mock_session.call_tool.call_args.kwargs["allow_input_required"] is True
 
 
 @pytest.mark.anyio
@@ -294,7 +316,9 @@ async def test_client_session_group_disconnect_non_existent_server():
             "mcp.client.session_group.sse_client",
         ),  # url, headers, timeout, sse_read_timeout
         (
-            StreamableHttpParameters(url="http://test.com/stream", terminate_on_close=False),
+            StreamableHttpParameters(
+                url="http://test.com/stream", terminate_on_close=False, max_sse_event_size=32 * 1024 * 1024
+            ),
             "streamablehttp",
             "mcp.client.session_group.streamable_http_client",
         ),  # url, headers, timeout, sse_read_timeout, terminate_on_close
@@ -363,7 +387,8 @@ async def test_client_session_group_establish_session_parameterized(
                 call_args = mock_specific_client_func.call_args
                 assert call_args.kwargs["url"] == server_params_instance.url
                 assert call_args.kwargs["terminate_on_close"] == server_params_instance.terminate_on_close
-                assert isinstance(call_args.kwargs["http_client"], httpx.AsyncClient)
+                assert call_args.kwargs["max_sse_event_size"] == server_params_instance.max_sse_event_size
+                assert isinstance(call_args.kwargs["http_client"], httpx2.AsyncClient)
 
             mock_client_cm_instance.__aenter__.assert_awaited_once()
 
@@ -385,3 +410,79 @@ async def test_client_session_group_establish_session_parameterized(
             # 3. Assert returned values
             assert returned_server_info is mock_initialize_result.server_info
             assert returned_session is mock_entered_session
+
+
+HEALTHY = StreamableHttpParameters(url="http://localhost:8000/mcp")
+FLAKY = StreamableHttpParameters(url="http://localhost:8001/mcp")
+
+
+async def refuse() -> None:
+    raise httpx2.ConnectError("refused")
+
+
+@contextlib.asynccontextmanager
+async def http_group(method: str, fault: Callable[[], Awaitable[None]]) -> AsyncIterator[ClientSessionGroup]:
+    """A group whose URLs reach an in-process server, except that `method` sent to `FLAKY` runs `fault`."""
+    server = MCPServer("echoer")
+
+    @server.tool()
+    async def echo(text: str) -> str:
+        return text
+
+    app = server.streamable_http_app()
+
+    async def on_request(request: httpx2.Request) -> None:
+        if request.url == FLAKY.url and method.encode() in request.content:
+            await fault()
+
+    def create_http_client(**_: object) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=StreamingASGITransport(app), event_hooks={"request": [on_request]})
+
+    with mock.patch("mcp.client.session_group.create_mcp_http_client", create_http_client):
+        async with server.session_manager.run(), contextlib.AsyncExitStack() as stack:
+            yield ClientSessionGroup(exit_stack=stack)
+
+
+@pytest.mark.anyio
+async def test_connecting_to_an_unreachable_server_raises_and_leaves_the_group_working() -> None:
+    """SDK-defined (#915): the caller gets the error, not a cancellation."""
+    with anyio.fail_after(5):
+        async with http_group("initialize", refuse) as group:
+            await group.connect_to_server(HEALTHY)
+            with pytest.RaisesGroup(httpx2.ConnectError, flatten_subgroups=True):
+                await group.connect_to_server(FLAKY)
+            result = await group.call_tool("echo", {"text": "hi"})
+            assert result.structured_content == {"result": "hi"}
+
+
+@pytest.mark.anyio
+async def test_timing_out_the_handshake_raises_timeout_error_and_leaves_the_group_working() -> None:
+    """SDK-defined: the half-open connection is closed, and the caller's own cancellation is not swallowed.
+
+    asyncio cancels only once, so unlike an anyio scope it would not make up for a swallowed cancellation.
+    """
+    timeout = asyncio.timeout(None)
+
+    async def give_up() -> None:
+        timeout.reschedule(0)
+        await anyio.sleep_forever()
+
+    with anyio.fail_after(5):
+        async with http_group("initialize", give_up) as group:
+            with pytest.raises(TimeoutError):
+                async with timeout:
+                    await group.connect_to_server(FLAKY)
+            await group.connect_to_server(HEALTHY)
+            assert list(group.tools) == ["echo"]
+
+
+@pytest.mark.anyio
+async def test_keep_open_on_network_error_keeps_a_grouped_server_connected_after_a_lost_call() -> None:
+    """SDK-defined: the setting on `StreamableHttpParameters` reaches that server's transport."""
+    with anyio.fail_after(5):
+        async with http_group("tools/call", refuse) as group:
+            params = StreamableHttpParameters(url=FLAKY.url, keep_open_on_network_error=True)
+            session = await group.connect_to_server(params)
+            with pytest.raises(ConnectionClosedError):
+                await group.call_tool("echo", {"text": "hi"})
+            assert [tool.name for tool in (await session.list_tools()).tools] == ["echo"]

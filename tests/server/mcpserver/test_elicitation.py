@@ -1,15 +1,20 @@
-"""Test the elicitation feature using stdio transport."""
+"""Test the elicitation feature over the in-memory client transport."""
 
-from typing import Any
+from enum import Enum, IntEnum, StrEnum
+from typing import Annotated, Any, Literal
 
+import mcp_types as types
 import pytest
-from pydantic import BaseModel, Field
+from inline_snapshot import snapshot
+from mcp_types import ElicitRequestParams, ElicitResult, TextContent
+from pydantic import BaseModel, Field, JsonValue
+from typing_extensions import TypeAliasType
 
-from mcp import Client, types
-from mcp.client.session import ClientSession, ElicitationFnT
-from mcp.server.mcpserver import Context, MCPServer
-from mcp.shared._context import RequestContext
-from mcp.types import ElicitRequestParams, ElicitResult, TextContent
+from mcp import Client
+from mcp.client import ClientRequestContext
+from mcp.client.session import ElicitationFnT
+from mcp.server.elicitation import render_elicitation_schema
+from mcp.server.mcpserver import Context, Elicit, MCPServer, Resolve
 
 
 # Shared schema for basic tests
@@ -43,7 +48,7 @@ async def call_tool_and_assert(
     text_contains: list[str] | None = None,
 ):
     """Helper to create session, call tool, and assert result."""
-    async with Client(mcp, elicitation_callback=elicitation_callback) as client:
+    async with Client(mcp, mode="legacy", elicitation_callback=elicitation_callback) as client:
         result = await client.call_tool(tool_name, args)
         assert len(result.content) == 1
         assert isinstance(result.content[0], TextContent)
@@ -58,13 +63,13 @@ async def call_tool_and_assert(
 
 
 @pytest.mark.anyio
-async def test_stdio_elicitation():
-    """Test the elicitation feature using stdio transport."""
-    mcp = MCPServer(name="StdioElicitationServer")
+async def test_elicitation_accept_returns_the_users_answer_to_the_tool():
+    """An accepted elicitation delivers the user's content back to the requesting tool."""
+    mcp = MCPServer(name="ElicitationServer")
     create_ask_user_tool(mcp)
 
     # Create a custom handler for elicitation requests
-    async def elicitation_callback(context: RequestContext[ClientSession], params: ElicitRequestParams):
+    async def elicitation_callback(context: ClientRequestContext, params: ElicitRequestParams):
         if params.message == "Tool wants to ask: What is your name?":
             return ElicitResult(action="accept", content={"answer": "Test User"})
         else:  # pragma: no cover
@@ -76,12 +81,12 @@ async def test_stdio_elicitation():
 
 
 @pytest.mark.anyio
-async def test_stdio_elicitation_decline():
-    """Test elicitation with user declining."""
-    mcp = MCPServer(name="StdioElicitationDeclineServer")
+async def test_elicitation_decline_reaches_the_tool_without_content():
+    """A declined elicitation reports the decline to the tool, with no content attached."""
+    mcp = MCPServer(name="ElicitationDeclineServer")
     create_ask_user_tool(mcp)
 
-    async def elicitation_callback(context: RequestContext[ClientSession], params: ElicitRequestParams):
+    async def elicitation_callback(context: ClientRequestContext, params: ElicitRequestParams):
         return ElicitResult(action="decline")
 
     await call_tool_and_assert(
@@ -119,12 +124,10 @@ async def test_elicitation_schema_validation():
     create_validation_tool("nested_model", InvalidNestedSchema)
 
     # Dummy callback (won't be called due to validation failure)
-    async def elicitation_callback(
-        context: RequestContext[ClientSession], params: ElicitRequestParams
-    ):  # pragma: no cover
+    async def elicitation_callback(context: ClientRequestContext, params: ElicitRequestParams):  # pragma: no cover
         return ElicitResult(action="accept", content={})
 
-    async with Client(mcp, elicitation_callback=elicitation_callback) as client:
+    async with Client(mcp, mode="legacy", elicitation_callback=elicitation_callback) as client:
         # Test both invalid schemas
         for tool_name, field_name in [("invalid_list", "numbers"), ("nested_model", "nested")]:
             result = await client.call_tool(tool_name, {})
@@ -176,7 +179,15 @@ async def test_elicitation_with_optional_fields():
 
     for content, expected in test_cases:
 
-        async def callback(context: RequestContext[ClientSession], params: ElicitRequestParams):
+        async def callback(context: ClientRequestContext, params: ElicitRequestParams):
+            assert isinstance(params, types.ElicitRequestFormParams)
+            # Optional fields render as the bare primitive (no anyOf), absent from `required`.
+            assert params.requested_schema["properties"]["optional_age"] == {
+                "type": "integer",
+                "title": "Optional Age",
+                "description": "Your age (optional)",
+            }
+            assert params.requested_schema["required"] == ["required_name"]
             return ElicitResult(action="accept", content=content)
 
         await call_tool_and_assert(mcp, callback, "optional_tool", {}, expected)
@@ -194,9 +205,7 @@ async def test_elicitation_with_optional_fields():
         except TypeError as e:
             return f"Validation failed: {str(e)}"
 
-    async def elicitation_callback(
-        context: RequestContext[ClientSession], params: ElicitRequestParams
-    ):  # pragma: no cover
+    async def elicitation_callback(context: ClientRequestContext, params: ElicitRequestParams):  # pragma: no cover
         return ElicitResult(action="accept", content={})
 
     await call_tool_and_assert(
@@ -207,45 +216,32 @@ async def test_elicitation_with_optional_fields():
         text_contains=["Validation failed:", "optional_list"],
     )
 
-    # Test valid list[str] for multi-select enum
-    class ValidMultiSelectSchema(BaseModel):
+    # Bare `list[str]` renders without enum items and so is not a spec MultiSelectEnumSchema.
+    class BareListSchema(BaseModel):
         name: str = Field(description="Name")
         tags: list[str] = Field(description="Tags")
 
-    @mcp.tool(description="Tool with valid list[str] field")
-    async def valid_multiselect_tool(ctx: Context) -> str:
-        result = await ctx.elicit(message="Please provide tags", schema=ValidMultiSelectSchema)
-        if result.action == "accept" and result.data:
-            return f"Name: {result.data.name}, Tags: {', '.join(result.data.tags)}"
-        return f"User {result.action}"  # pragma: no cover
+    def make_reject_tool(tool_name: str, schema_cls: type[BaseModel]) -> None:
+        @mcp.tool(name=tool_name, description="Tool with a rejected field")
+        async def _tool(ctx: Context) -> str:
+            try:
+                await ctx.elicit(message="Provide value", schema=schema_cls)
+            except TypeError as e:
+                return f"Validation failed: {str(e)}"
+            raise NotImplementedError
 
-    async def multiselect_callback(context: RequestContext[ClientSession], params: ElicitRequestParams):
-        if "Please provide tags" in params.message:
-            return ElicitResult(action="accept", content={"name": "Test", "tags": ["tag1", "tag2"]})
-        return ElicitResult(action="decline")  # pragma: no cover
-
-    await call_tool_and_assert(mcp, multiselect_callback, "valid_multiselect_tool", {}, "Name: Test, Tags: tag1, tag2")
-
-    # Test Optional[list[str]] for optional multi-select enum
-    class OptionalMultiSelectSchema(BaseModel):
-        name: str = Field(description="Name")
-        tags: list[str] | None = Field(default=None, description="Optional tags")
-
-    @mcp.tool(description="Tool with optional list[str] field")
-    async def optional_multiselect_tool(ctx: Context) -> str:
-        result = await ctx.elicit(message="Please provide optional tags", schema=OptionalMultiSelectSchema)
-        if result.action == "accept" and result.data:
-            tags_str = ", ".join(result.data.tags) if result.data.tags else "none"
-            return f"Name: {result.data.name}, Tags: {tags_str}"
-        return f"User {result.action}"  # pragma: no cover
-
-    async def optional_multiselect_callback(context: RequestContext[ClientSession], params: ElicitRequestParams):
-        if "Please provide optional tags" in params.message:
-            return ElicitResult(action="accept", content={"name": "Test", "tags": ["tag1", "tag2"]})
-        return ElicitResult(action="decline")  # pragma: no cover
-
+    make_reject_tool("bare_list_tool", BareListSchema)
     await call_tool_and_assert(
-        mcp, optional_multiselect_callback, "optional_multiselect_tool", {}, "Name: Test, Tags: tag1, tag2"
+        mcp, elicitation_callback, "bare_list_tool", {}, text_contains=["Validation failed:", "tags"]
+    )
+
+    # A union of two primitives renders as `anyOf`, outside `PrimitiveSchemaDefinition`.
+    class MultiPrimitiveSchema(BaseModel):
+        value: int | str = Field(description="Value")
+
+    make_reject_tool("multi_primitive_tool", MultiPrimitiveSchema)
+    await call_tool_and_assert(
+        mcp, elicitation_callback, "multi_primitive_tool", {}, text_contains=["Validation failed:", "value"]
     )
 
 
@@ -273,7 +269,7 @@ async def test_elicitation_with_default_values():
             return f"User {result.action}"
 
     # First verify that defaults are present in the JSON schema sent to clients
-    async def callback_schema_verify(context: RequestContext[ClientSession], params: ElicitRequestParams):
+    async def callback_schema_verify(context: ClientRequestContext, params: ElicitRequestParams):
         # Verify the schema includes defaults
         assert isinstance(params, types.ElicitRequestFormParams), "Expected form mode elicitation"
         schema = params.requested_schema
@@ -295,7 +291,7 @@ async def test_elicitation_with_default_values():
     )
 
     # Test overriding defaults
-    async def callback_override(context: RequestContext[ClientSession], params: ElicitRequestParams):
+    async def callback_override(context: ClientRequestContext, params: ElicitRequestParams):
         return ElicitResult(
             action="accept", content={"email": "john@example.com", "name": "John", "age": 25, "subscribe": False}
         )
@@ -332,7 +328,22 @@ async def test_elicitation_with_enum_titles():
             return f"User: {result.data.user_name}, Favorite: {result.data.favorite_color}"
         return f"User {result.action}"  # pragma: no cover
 
-    # Test multi-select with titles using anyOf
+    # Test legacy enumNames format
+    class LegacyColorSchema(BaseModel):
+        user_name: str = Field(description="Your name")
+        color: str = Field(
+            description="Select a color",
+            json_schema_extra={"enum": ["red", "green", "blue"], "enumNames": ["Red", "Green", "Blue"]},
+        )
+
+    @mcp.tool(description="Legacy enum format")
+    async def select_color_legacy(ctx: Context) -> str:
+        result = await ctx.elicit(message="Select a color (legacy format)", schema=LegacyColorSchema)
+        if result.action == "accept" and result.data:
+            return f"User: {result.data.user_name}, Color: {result.data.color}"
+        return f"User {result.action}"  # pragma: no cover
+
+    # Test multi-select with titles using items.anyOf
     class FavoriteColorsSchema(BaseModel):
         user_name: str = Field(description="Your name")
         favorite_colors: list[str] = Field(
@@ -354,32 +365,14 @@ async def test_elicitation_with_enum_titles():
         result = await ctx.elicit(message="Select your favorite colors", schema=FavoriteColorsSchema)
         if result.action == "accept" and result.data:
             return f"User: {result.data.user_name}, Colors: {', '.join(result.data.favorite_colors)}"
-        return f"User {result.action}"  # pragma: no cover
+        raise NotImplementedError
 
-    # Test legacy enumNames format
-    class LegacyColorSchema(BaseModel):
-        user_name: str = Field(description="Your name")
-        color: str = Field(
-            description="Select a color",
-            json_schema_extra={"enum": ["red", "green", "blue"], "enumNames": ["Red", "Green", "Blue"]},
-        )
-
-    @mcp.tool(description="Legacy enum format")
-    async def select_color_legacy(ctx: Context) -> str:
-        result = await ctx.elicit(message="Select a color (legacy format)", schema=LegacyColorSchema)
-        if result.action == "accept" and result.data:
-            return f"User: {result.data.user_name}, Color: {result.data.color}"
-        return f"User {result.action}"  # pragma: no cover
-
-    async def enum_callback(context: RequestContext[ClientSession], params: ElicitRequestParams):
-        if "colors" in params.message and "legacy" not in params.message:
+    async def enum_callback(context: ClientRequestContext, params: ElicitRequestParams):
+        if "colors" in params.message:
             return ElicitResult(action="accept", content={"user_name": "Bob", "favorite_colors": ["red", "green"]})
-        elif "color" in params.message:
-            if "legacy" in params.message:
-                return ElicitResult(action="accept", content={"user_name": "Charlie", "color": "green"})
-            else:
-                return ElicitResult(action="accept", content={"user_name": "Alice", "favorite_color": "blue"})
-        return ElicitResult(action="decline")  # pragma: no cover
+        if "legacy" in params.message:
+            return ElicitResult(action="accept", content={"user_name": "Charlie", "color": "green"})
+        return ElicitResult(action="accept", content={"user_name": "Alice", "favorite_color": "blue"})
 
     # Test single-select with titles
     await call_tool_and_assert(mcp, enum_callback, "select_favorite_color", {}, "User: Alice, Favorite: blue")
@@ -389,3 +382,307 @@ async def test_elicitation_with_enum_titles():
 
     # Test legacy enumNames format
     await call_tool_and_assert(mcp, enum_callback, "select_color_legacy", {}, "User: Charlie, Color: green")
+
+
+@pytest.mark.anyio
+async def test_elicitation_literal_field_renders_as_a_spec_enum_schema():
+    """`Literal[...]` and `list[Literal[...]]` render as the spec's enum schemas and pass the gate."""
+    mcp = MCPServer(name="LiteralServer")
+
+    class LiteralSchema(BaseModel):
+        size: Literal["s", "m", "l"] = Field(description="Size")
+        extras: list[Literal["a", "b"]] = Field(description="Extras")
+
+    @mcp.tool(description="Literal selection")
+    async def pick(ctx: Context) -> str:
+        result = await ctx.elicit(message="Pick", schema=LiteralSchema)
+        if result.action == "accept" and result.data:
+            return f"{result.data.size}:{','.join(result.data.extras)}"
+        raise NotImplementedError
+
+    async def callback(context: ClientRequestContext, params: ElicitRequestParams):
+        assert isinstance(params, types.ElicitRequestFormParams)
+        assert params.requested_schema["properties"]["size"]["enum"] == ["s", "m", "l"]
+        assert params.requested_schema["properties"]["extras"]["items"]["enum"] == ["a", "b"]
+        return ElicitResult(action="accept", content={"size": "m", "extras": ["a"]})
+
+    await call_tool_and_assert(mcp, callback, "pick", {}, "m:a")
+
+
+class Color(StrEnum):
+    """A paint color."""
+
+    RED = "red"
+    BLUE = "blue"
+
+
+Size = TypeAliasType("Size", Literal["s", "m"])
+
+
+async def schema_sent_for(form: type[BaseModel]) -> types.ElicitRequestedSchema:
+    """Return the schema a client receives when a tool passes `form` to `ctx.elicit`."""
+    mcp = MCPServer()
+
+    @mcp.tool()
+    async def ask(ctx: Context) -> None:
+        await ctx.elicit(message="Pick", schema=form)
+
+    received: list[ElicitRequestParams] = []
+
+    async def callback(context: ClientRequestContext, params: ElicitRequestParams) -> ElicitResult:
+        received.append(params)
+        return ElicitResult(action="decline")
+
+    async with Client(mcp, mode="legacy", elicitation_callback=callback) as client:
+        result = await client.call_tool("ask", {})
+
+    assert not result.is_error
+    (params,) = received
+    assert isinstance(params, types.ElicitRequestFormParams)
+    return params.requested_schema
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+async def test_string_enum_fields_are_asked_as_inline_enums_and_answered_as_members(
+    mode: Literal["legacy", "auto"],
+) -> None:
+    """String `Enum` fields reach the client as the spec's single- and multi-select enums in both protocol eras.
+    Titling them from the field name, and leaving out the class docstring, is SDK-defined."""
+
+    class Finish(Enum):
+        MATTE = "matte"
+        GLOSS = "gloss"
+
+    class Paint(BaseModel):
+        finish: Finish
+        accents: list[Color]
+        wall_color: Color = Color.RED
+        trim_color: Color | None = None
+
+    def ask() -> Elicit[Paint]:
+        return Elicit("Which paint?", Paint)
+
+    mcp = MCPServer()
+    answers: list[Paint] = []
+
+    @mcp.tool()
+    async def decorate(paint: Annotated[Paint, Resolve(ask)]) -> None:
+        answers.append(paint)
+
+    received: list[ElicitRequestParams] = []
+
+    async def callback(context: ClientRequestContext, params: ElicitRequestParams) -> ElicitResult:
+        received.append(params)
+        return ElicitResult(action="accept", content={"finish": "gloss", "accents": ["red", "blue"]})
+
+    async with Client(mcp, mode=mode, elicitation_callback=callback) as client:
+        await client.call_tool("decorate", {})
+
+    assert answers == [Paint(finish=Finish.GLOSS, accents=[Color.RED, Color.BLUE])]
+    (params,) = received
+    assert isinstance(params, types.ElicitRequestFormParams)
+    assert params.requested_schema["properties"] == snapshot(
+        {
+            "finish": {"enum": ["matte", "gloss"], "type": "string", "title": "Finish"},
+            "accents": {"items": {"enum": ["red", "blue"], "type": "string"}, "title": "Accents", "type": "array"},
+            "wall_color": {"default": "red", "enum": ["red", "blue"], "type": "string", "title": "Wall Color"},
+            "trim_color": {"enum": ["red", "blue"], "type": "string", "title": "Trim Color"},
+        }
+    )
+
+
+@pytest.mark.anyio
+async def test_one_value_literal_is_offered_as_an_enum_and_keeps_its_const() -> None:
+    """The spec lists even a single option under `enum`. Keeping `const` for clients that read it is SDK-defined."""
+
+    class Form(BaseModel):
+        channel: Literal["email"]
+        channels: list[Literal["email"]]
+
+    assert await schema_sent_for(Form) == snapshot(
+        {
+            "properties": {
+                "channel": {"const": "email", "title": "Channel", "type": "string", "enum": ["email"]},
+                "channels": {
+                    "items": {"const": "email", "type": "string", "enum": ["email"]},
+                    "title": "Channels",
+                    "type": "array",
+                },
+            },
+            "required": ["channel", "channels"],
+            "title": "Form",
+            "type": "object",
+        }
+    )
+
+
+@pytest.mark.anyio
+async def test_named_alias_of_a_literal_is_offered_as_an_inline_enum() -> None:
+    """SDK-defined: `type Size = Literal[...]`, which pydantic also moves to `$defs`, works like the bare `Literal`."""
+
+    class Form(BaseModel):
+        shirt: Size
+
+    assert await schema_sent_for(Form) == snapshot(
+        {
+            "properties": {"shirt": {"enum": ["s", "m"], "type": "string", "title": "Shirt"}},
+            "required": ["shirt"],
+            "title": "Form",
+            "type": "object",
+        }
+    )
+
+
+@pytest.mark.anyio
+async def test_enum_value_with_two_names_is_offered_once() -> None:
+    """SDK-defined: an enum alias does not show the user the same option twice."""
+
+    class Speed(StrEnum):
+        SLOW = "slow"
+        FAST = "fast"
+        DEFAULT = "slow"
+
+    class Form(BaseModel):
+        speed: Speed
+
+    assert await schema_sent_for(Form) == snapshot(
+        {
+            "properties": {"speed": {"enum": ["slow", "fast"], "type": "string", "title": "Speed"}},
+            "required": ["speed"],
+            "title": "Form",
+            "type": "object",
+        }
+    )
+
+
+@pytest.mark.anyio
+async def test_enum_field_keeps_its_own_title_and_description() -> None:
+    """SDK-defined: labels set on the field are sent, even ones that repeat the enum's name and docstring."""
+
+    class Form(BaseModel):
+        wall: Color = Field(title="Main wall", description="Behind the sofa")
+        trim: Color = Field(title=Color.__name__, description=Color.__doc__)
+
+    assert await schema_sent_for(Form) == snapshot(
+        {
+            "properties": {
+                "wall": {
+                    "description": "Behind the sofa",
+                    "title": "Main wall",
+                    "enum": ["red", "blue"],
+                    "type": "string",
+                },
+                "trim": {"description": "A paint color.", "title": "Color", "enum": ["red", "blue"], "type": "string"},
+            },
+            "required": ["wall", "trim"],
+            "title": "Form",
+            "type": "object",
+        }
+    )
+
+
+@pytest.mark.anyio
+async def test_options_written_on_the_field_are_the_only_ones_offered() -> None:
+    """SDK-defined: a hand-written `enum` is not widened, and titled options gain no untitled `enum` beside them."""
+    titled: JsonValue = [{"const": "red", "title": "Brick"}]
+
+    class Form(BaseModel):
+        narrowed: Color = Field(json_schema_extra={"enum": ["red"]})
+        titled_enum: Color = Field(json_schema_extra={"oneOf": titled})
+        titled_literal: Literal["red"] = Field(json_schema_extra={"oneOf": titled})
+
+    assert await schema_sent_for(Form) == snapshot(
+        {
+            "properties": {
+                "narrowed": {"enum": ["red"], "type": "string", "title": "Narrowed"},
+                "titled_enum": {
+                    "oneOf": [{"const": "red", "title": "Brick"}],
+                    "type": "string",
+                    "title": "Titled Enum",
+                },
+                "titled_literal": {
+                    "const": "red",
+                    "oneOf": [{"const": "red", "title": "Brick"}],
+                    "title": "Titled Literal",
+                    "type": "string",
+                },
+            },
+            "required": ["narrowed", "titled_enum", "titled_literal"],
+            "title": "Form",
+            "type": "object",
+        }
+    )
+
+
+@pytest.mark.anyio
+async def test_definition_is_kept_while_another_field_still_refers_to_it() -> None:
+    """SDK-defined: a titled multi-select is sent as written, so its `$ref` must still resolve."""
+    titled: JsonValue = [{"const": "red", "title": "Brick"}]
+
+    class Form(BaseModel):
+        size: Size
+        wall: Color
+        accents: list[Annotated[Color, Field(json_schema_extra={"anyOf": titled})]]
+
+    assert await schema_sent_for(Form) == snapshot(
+        {
+            "$defs": {
+                "Color": {"description": "A paint color.", "enum": ["red", "blue"], "title": "Color", "type": "string"}
+            },
+            "properties": {
+                "size": {"enum": ["s", "m"], "type": "string", "title": "Size"},
+                "wall": {"enum": ["red", "blue"], "type": "string", "title": "Wall"},
+                "accents": {
+                    "items": {"$ref": "#/$defs/Color", "anyOf": [{"const": "red", "title": "Brick"}]},
+                    "title": "Accents",
+                    "type": "array",
+                },
+            },
+            "required": ["size", "wall", "accents"],
+            "title": "Form",
+            "type": "object",
+        }
+    )
+
+
+@pytest.mark.anyio
+async def test_definition_is_kept_while_a_union_member_still_refers_to_it() -> None:
+    """SDK-defined: a union declared to be a string is sent as written, so the `$ref` in its `anyOf` must resolve."""
+
+    class Form(BaseModel):
+        shirt: Size
+        hat: Size | str = Field(json_schema_extra={"type": "string"})
+
+    assert await schema_sent_for(Form) == snapshot(
+        {
+            "$defs": {"Size": {"enum": ["s", "m"], "type": "string"}},
+            "properties": {
+                "shirt": {"enum": ["s", "m"], "type": "string", "title": "Shirt"},
+                "hat": {"anyOf": [{"$ref": "#/$defs/Size"}, {"type": "string"}], "title": "Hat", "type": "string"},
+            },
+            "required": ["shirt", "hat"],
+            "title": "Form",
+            "type": "object",
+        }
+    )
+
+
+@pytest.mark.parametrize("extra", [{}, {"type": "integer"}], ids=["plain", "type-repeated-on-field"])
+def test_enum_of_integers_is_rejected(extra: dict[str, JsonValue]) -> None:
+    """The spec's enum schemas hold only strings."""
+
+    class Coats(IntEnum):
+        ONE = 1
+        TWO = 2
+
+    class Form(BaseModel):
+        coats: Coats = Field(json_schema_extra=extra)
+
+    with pytest.raises(TypeError) as exc_info:
+        render_elicitation_schema(Form)
+
+    assert str(exc_info.value) == snapshot(
+        "Elicitation schema field 'coats' rendered as {'$ref': '#/$defs/Coats'}, "
+        "which is not a valid PrimitiveSchemaDefinition"
+    )

@@ -2,12 +2,164 @@ import json
 import threading
 from typing import Any
 
+import anyio
+import anyio.from_thread
+import anyio.to_thread
 import pytest
+from inline_snapshot import snapshot
+from mcp_types import Annotations, ElicitRequest, ElicitRequestFormParams, InputRequiredResult, TextResourceContents
 from pydantic import BaseModel
 
+from mcp import Client
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ResourceError
 from mcp.server.mcpserver.resources import FunctionResource, ResourceTemplate
-from mcp.types import Annotations
+from mcp.server.mcpserver.resources.templates import (
+    DEFAULT_RESOURCE_SECURITY,
+    ResourceSecurity,
+    ResourceSecurityError,
+)
+
+
+def _make(uri_template: str, security: ResourceSecurity = DEFAULT_RESOURCE_SECURITY) -> ResourceTemplate:
+    def handler(**kwargs: Any) -> str:
+        raise NotImplementedError  # these tests only exercise matches()
+
+    return ResourceTemplate.from_function(fn=handler, uri_template=uri_template, security=security)
+
+
+def test_matches_rfc6570_reserved_expansion():
+    # {+path} allows / — the feature the old regex implementation couldn't support
+    t = _make("file://docs/{+path}")
+    assert t.matches("file://docs/src/main.py") == {"path": "src/main.py"}
+
+
+def test_matches_rejects_encoded_slash_traversal():
+    # %2F decodes to / in UriTemplate.match(), giving "../../etc/passwd".
+    # ResourceSecurity's traversal check then rejects the '..' components.
+    t = _make("file://docs/{name}")
+    with pytest.raises(ResourceSecurityError, match="'name'"):
+        t.matches("file://docs/..%2F..%2Fetc%2Fpasswd")
+
+
+def test_matches_rejects_path_traversal_by_default():
+    t = _make("file://docs/{name}")
+    with pytest.raises(ResourceSecurityError):
+        t.matches("file://docs/..")
+
+
+def test_matches_rejects_path_traversal_in_reserved_var():
+    # Even {+path} gets the traversal check — it's semantic, not structural
+    t = _make("file://docs/{+path}")
+    with pytest.raises(ResourceSecurityError):
+        t.matches("file://docs/../../etc/passwd")
+
+
+def test_matches_rejects_absolute_path():
+    t = _make("file://docs/{+path}")
+    with pytest.raises(ResourceSecurityError):
+        t.matches("file://docs//etc/passwd")
+
+
+def test_matches_allows_dotdot_as_substring():
+    # .. is only dangerous as a path component
+    t = _make("git://refs/{range}")
+    assert t.matches("git://refs/v1.0..v2.0") == {"range": "v1.0..v2.0"}
+
+
+def test_matches_exempt_params_skip_security():
+    policy = ResourceSecurity(exempt_params={"range"})
+    t = _make("git://diff/{+range}", security=policy)
+    assert t.matches("git://diff/../foo") == {"range": "../foo"}
+
+
+def test_matches_disabled_policy_allows_traversal():
+    policy = ResourceSecurity(reject_path_traversal=False, reject_absolute_paths=False)
+    t = _make("file://docs/{name}", security=policy)
+    assert t.matches("file://docs/..") == {"name": ".."}
+
+
+def test_matches_rejects_null_byte_by_default():
+    # %00 decodes to \x00 which defeats string comparisons
+    # ("..\x00" != "..") and can truncate in C extensions.
+    t = _make("file://docs/{name}")
+    with pytest.raises(ResourceSecurityError):
+        t.matches("file://docs/key%00.txt")
+    # Null byte also defeats the traversal check's component comparison
+    with pytest.raises(ResourceSecurityError):
+        t.matches("file://docs/..%00%2Fsecret")
+
+
+def test_matches_null_byte_check_can_be_disabled():
+    policy = ResourceSecurity(reject_null_bytes=False)
+    t = _make("file://docs/{name}", security=policy)
+    assert t.matches("file://docs/key%00.txt") == {"name": "key\x00.txt"}
+
+
+def test_security_rejection_does_not_fall_through_to_next_template():
+    # A strict template's security rejection must halt iteration, not
+    # fall through to a later permissive template. Previously matches()
+    # returned None for both "no match" and "security failed", making
+    # registration order security-critical.
+    strict = _make("file://docs/{name}")
+    lax = _make(
+        "file://docs/{+path}",
+        security=ResourceSecurity(exempt_params={"path"}),
+    )
+    uri = "file://docs/..%2Fsecrets"
+    # Strict matches structurally then fails security -> raises.
+    with pytest.raises(ResourceSecurityError) as exc:
+        strict.matches(uri)
+    assert exc.value.param == "name"
+    # If this raised, the resource manager never reaches the lax
+    # template. Verify the lax template WOULD have accepted it.
+    assert lax.matches(uri) == {"path": "../secrets"}
+
+
+def test_matches_explode_checks_each_segment():
+    t = _make("api{/parts*}")
+    assert t.matches("api/a/b/c") == {"parts": ["a", "b", "c"]}
+    # Any segment with traversal rejects the whole match
+    with pytest.raises(ResourceSecurityError):
+        t.matches("api/a/../c")
+
+
+def test_matches_encoded_backslash_caught_by_traversal_check():
+    # %5C decodes to '\\'. The traversal check normalizes '\\' to '/'
+    # and catches the '..' components.
+    t = _make("file://docs/{name}")
+    with pytest.raises(ResourceSecurityError):
+        t.matches("file://docs/..%5C..%5Csecret")
+
+
+def test_matches_encoded_dots_caught_by_traversal_check():
+    # %2E%2E decodes to '..' which the traversal check rejects.
+    t = _make("file://docs/{name}")
+    with pytest.raises(ResourceSecurityError):
+        t.matches("file://docs/%2E%2E")
+
+
+def test_matches_mixed_encoded_and_literal_slash():
+    # The literal '/' stops the simple-var regex, so the URI doesn't
+    # match the template at all.
+    t = _make("file://docs/{name}")
+    assert t.matches("file://docs/..%2F../etc") is None
+
+
+def test_matches_encoded_slash_without_traversal_allowed():
+    # %2F decoding to '/' is fine when there's no traversal involved.
+    # UriTemplate accepts it; ResourceSecurity only blocks '..' and
+    # absolute paths. Handlers that need single-segment should use
+    # safe_join or validate explicitly.
+    t = _make("file://docs/{name}")
+    assert t.matches("file://docs/sub%2Ffile.txt") == {"name": "sub/file.txt"}
+
+
+def test_matches_escapes_template_literals():
+    # Regression: old impl treated . as regex wildcard
+    t = _make("data://v1.0/{id}")
+    assert t.matches("data://v1.0/42") == {"id": "42"}
+    assert t.matches("data://v1X0/42") is None
 
 
 class TestResourceTemplate:
@@ -87,7 +239,7 @@ class TestResourceTemplate:
             name="fail",
         )
 
-        with pytest.raises(ValueError, match="Error creating resource from template"):
+        with pytest.raises(ResourceError, match="Error creating resource from template"):
             await template.create_resource("fail://test", {"x": "test"}, Context())
 
     @pytest.mark.anyio
@@ -256,6 +408,7 @@ class TestResourceTemplateAnnotations:
 
         # Create a resource from the template
         resource = await template.create_resource("resource://items/123", {"item_id": "123"}, Context())
+        assert not isinstance(resource, InputRequiredResult)
 
         # The resource should inherit the template's annotations
         assert resource.annotations is not None
@@ -330,3 +483,162 @@ async def test_sync_fn_runs_in_worker_thread():
     assert isinstance(resource, FunctionResource)
     assert await resource.read() == "hello world"
     assert fn_thread[0] != main_thread
+
+
+@pytest.mark.anyio
+async def test_async_template_can_be_read_while_every_worker_thread_is_busy() -> None:
+    """SDK-defined: reading an `async def` template needs no worker thread, so it does not queue
+    behind blocking tools."""
+    mcp = MCPServer()
+    tool_started = anyio.Event()
+    read_finished = anyio.Event()
+
+    @mcp.tool()
+    def block() -> None:
+        anyio.from_thread.run_sync(tool_started.set)
+        anyio.from_thread.run(read_finished.wait)
+
+    @mcp.resource("orders://{order_id}")
+    async def order(order_id: str) -> str:
+        return f"order {order_id}"
+
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    total_tokens = limiter.total_tokens
+
+    async with Client(mcp) as client, anyio.create_task_group() as tg:
+        limiter.total_tokens = 1
+        tg.start_soon(client.call_tool, "block")
+        try:
+            with anyio.fail_after(5):
+                await tool_started.wait()
+                assert limiter.available_tokens == 0
+                result = await client.read_resource("orders://42")
+        finally:
+            read_finished.set()
+            limiter.total_tokens = total_tokens
+
+        assert result.contents == snapshot(
+            [TextResourceContents(uri="orders://42", mime_type="text/plain", text="order 42")]
+        )
+
+
+@pytest.mark.anyio
+async def test_reading_an_async_template_that_never_awaits_lets_other_tasks_run() -> None:
+    """SDK-defined: server code that polls a template does not starve the task it is waiting for."""
+    mcp = MCPServer()
+    shipped = anyio.Event()
+
+    @mcp.resource("orders://{order_id}")
+    async def order(order_id: str) -> str:
+        return f"order {order_id}"
+
+    async def ship() -> None:
+        shipped.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(ship)
+        assert not shipped.is_set()
+        # Not through a `Client`, which yields on every request anyway.
+        await mcp.read_resource("orders://42")
+        assert shipped.is_set()
+
+
+@pytest.mark.anyio
+async def test_read_cancelled_while_a_sync_template_runs_discards_the_result() -> None:
+    """SDK-defined: a worker thread cannot be interrupted, so the cancellation lands once the
+    function has returned."""
+    mcp = MCPServer()
+    read_scope = anyio.CancelScope()
+
+    @mcp.resource("orders://{order_id}")
+    def order(order_id: str) -> str:
+        anyio.from_thread.run_sync(read_scope.cancel)
+        return f"order {order_id}"
+
+    async with Client(mcp) as client:
+        with read_scope:
+            await client.read_resource("orders://42")
+
+        assert read_scope.cancelled_caught
+
+
+@pytest.mark.anyio
+async def test_read_cancelled_while_an_async_template_awaits_a_thread_discards_the_result() -> None:
+    """SDK-defined: an `async def` template that offloads its own blocking work also outlives the
+    cancellation, which lands once it has returned."""
+    mcp = MCPServer()
+    read_scope = anyio.CancelScope()
+
+    def load_order(order_id: str) -> str:
+        anyio.from_thread.run_sync(read_scope.cancel)
+        return f"order {order_id}"
+
+    @mcp.resource("orders://{order_id}")
+    async def order(order_id: str) -> str:
+        return await anyio.to_thread.run_sync(load_order, order_id)
+
+    async with Client(mcp) as client:
+        with read_scope:
+            await client.read_resource("orders://42")
+
+        assert read_scope.cancelled_caught
+
+
+@pytest.mark.anyio
+async def test_read_cancelled_while_a_sync_template_runs_discards_an_input_required_result() -> None:
+    """SDK-defined: a cancelled read does not hand its caller another round to answer."""
+    mcp = MCPServer()
+    read_scope = anyio.CancelScope()
+
+    @mcp.resource("orders://{order_id}")
+    def order(order_id: str) -> InputRequiredResult:
+        anyio.from_thread.run_sync(read_scope.cancel)
+        return InputRequiredResult(request_state=order_id)
+
+    async with Client(mcp) as client:
+        with read_scope:
+            await client.session.read_resource("orders://42", allow_input_required=True)
+
+        assert read_scope.cancelled_caught
+
+
+@pytest.mark.anyio
+async def test_create_resource_passes_input_required_result_through_unchanged():
+    """create_resource returns the InputRequiredResult the template function returned
+    instead of wrapping it in a FunctionResource (SEP-2322 multi-round-trip pass-through)."""
+    sentinel = InputRequiredResult(
+        input_requests={
+            "who": ElicitRequest(
+                params=ElicitRequestFormParams(
+                    message="Who is this for?",
+                    requested_schema={
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"],
+                    },
+                )
+            )
+        }
+    )
+
+    def ask(topic: str) -> InputRequiredResult:
+        return sentinel
+
+    template = ResourceTemplate.from_function(fn=ask, uri_template="ask://{topic}")
+    result = await template.create_resource("ask://databases", {"topic": "databases"}, Context())
+    assert result is sentinel
+
+
+class _Chart:
+    """A plain class pydantic cannot build a schema for."""
+
+
+def test_template_return_annotation_is_not_run_through_tool_output_schema_derivation() -> None:
+    """SDK-defined: a resource template only needs its argument model, so an unschematizable return
+    annotation registers (it used to raise from the tool structured-output machinery)."""
+
+    def charts(year: str) -> list[_Chart]:
+        raise NotImplementedError
+
+    template = ResourceTemplate.from_function(charts, uri_template="charts://{year}")
+    assert template.uri_template == "charts://{year}"

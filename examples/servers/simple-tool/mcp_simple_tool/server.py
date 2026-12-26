@@ -1,15 +1,17 @@
 import anyio
 import click
-from mcp import types
+import httpx2
+import mcp.types as types
+from mcp import MCPError
 from mcp.server import Server, ServerRequestContext
-from mcp.shared._httpx_utils import create_mcp_http_client
 
 
 async def fetch_website(
     url: str,
 ) -> list[types.ContentBlock]:
     headers = {"User-Agent": "MCP Test Server (github.com/modelcontextprotocol/python-sdk)"}
-    async with create_mcp_http_client(headers=headers) as client:
+    timeout = httpx2.Timeout(30, read=300)
+    async with httpx2.AsyncClient(headers=headers, timeout=timeout, follow_redirects=True) as client:
         response = await client.get(url)
         response.raise_for_status()
         return [types.TextContent(type="text", text=response.text)]
@@ -41,10 +43,10 @@ async def handle_list_tools(
 
 async def handle_call_tool(ctx: ServerRequestContext, params: types.CallToolRequestParams) -> types.CallToolResult:
     if params.name != "fetch":
-        raise ValueError(f"Unknown tool: {params.name}")
+        raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown tool: {params.name}")
     arguments = params.arguments or {}
     if "url" not in arguments:
-        raise ValueError("Missing required argument 'url'")
+        return types.CallToolResult(content=[types.TextContent(text="Missing required argument 'url'")], is_error=True)
     content = await fetch_website(arguments["url"])
     return types.CallToolResult(content=content)
 

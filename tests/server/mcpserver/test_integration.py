@@ -9,34 +9,20 @@ single-feature example servers over an in-memory transport.
 # pyright: reportUnknownVariableType=false
 # pyright: reportUnknownArgumentType=false
 
+import base64
+import io
 import json
+from pathlib import Path
 
 import pytest
 from inline_snapshot import snapshot
-
-from examples.snippets.servers import (
-    basic_prompt,
-    basic_resource,
-    basic_tool,
-    completion,
-    elicitation,
-    mcpserver_quickstart,
-    notifications,
-    sampling,
-    structured_output,
-    tool_progress,
-)
-from mcp.client import Client
-from mcp.client.session import ClientSession
-from mcp.shared._context import RequestContext
-from mcp.shared.session import RequestResponder
-from mcp.types import (
-    ClientResult,
+from mcp_types import (
     CreateMessageRequestParams,
     CreateMessageResult,
     ElicitRequestParams,
     ElicitResult,
     GetPromptResult,
+    ImageContent,
     LoggingMessageNotification,
     LoggingMessageNotificationParams,
     NotificationParams,
@@ -47,11 +33,26 @@ from mcp.types import (
     ResourceListChangedNotification,
     ResourceTemplateReference,
     ServerNotification,
-    ServerRequest,
     TextContent,
     TextResourceContents,
     ToolListChangedNotification,
 )
+from PIL import Image as PILImage
+
+from examples.snippets.servers import (
+    basic_prompt,
+    basic_resource,
+    basic_tool,
+    completion,
+    elicitation,
+    images,
+    mcpserver_quickstart,
+    notifications,
+    sampling,
+    structured_output,
+    tool_progress,
+)
+from mcp.client import Client, ClientRequestContext, IncomingMessage
 
 pytestmark = pytest.mark.anyio
 
@@ -65,9 +66,7 @@ class NotificationCollector:
         self.resource_notifications: list[NotificationParams | None] = []
         self.tool_notifications: list[NotificationParams | None] = []
 
-    async def handle_generic_notification(
-        self, message: RequestResponder[ServerRequest, ClientResult] | ServerNotification | Exception
-    ) -> None:
+    async def handle_generic_notification(self, message: IncomingMessage) -> None:
         """Handle any server notification and route to appropriate handler."""
         if isinstance(message, ServerNotification):  # pragma: no branch
             if isinstance(message, ProgressNotification):
@@ -80,9 +79,7 @@ class NotificationCollector:
                 self.tool_notifications.append(message.params)
 
 
-async def sampling_callback(
-    context: RequestContext[ClientSession], params: CreateMessageRequestParams
-) -> CreateMessageResult:
+async def sampling_callback(context: ClientRequestContext, params: CreateMessageRequestParams) -> CreateMessageResult:
     """Sampling callback for tests."""
     return CreateMessageResult(
         role="assistant",
@@ -94,7 +91,7 @@ async def sampling_callback(
     )
 
 
-async def elicitation_callback(context: RequestContext[ClientSession], params: ElicitRequestParams):
+async def elicitation_callback(context: ClientRequestContext, params: ElicitRequestParams):
     """Elicitation callback for tests."""
     # For restaurant booking test
     if "No tables available" in params.message:
@@ -109,7 +106,7 @@ async def elicitation_callback(context: RequestContext[ClientSession], params: E
 async def test_basic_tools() -> None:
     """Test basic tool functionality."""
     async with Client(basic_tool.mcp) as client:
-        assert client.initialize_result.capabilities.tools is not None
+        assert client.server_capabilities.tools is not None
 
         # Test sum tool
         tool_result = await client.call_tool("sum", {"a": 5, "b": 3})
@@ -127,7 +124,7 @@ async def test_basic_tools() -> None:
 async def test_basic_resources() -> None:
     """Test basic resource functionality."""
     async with Client(basic_resource.mcp) as client:
-        assert client.initialize_result.capabilities.resources is not None
+        assert client.server_capabilities.resources is not None
 
         # Test document resource
         doc_content = await client.read_resource("file://documents/readme")
@@ -149,7 +146,7 @@ async def test_basic_resources() -> None:
 async def test_basic_prompts() -> None:
     """Test basic prompt functionality."""
     async with Client(basic_prompt.mcp) as client:
-        assert client.initialize_result.capabilities.prompts is not None
+        assert client.server_capabilities.prompts is not None
 
         # Test review_code prompt
         prompts = await client.list_prompts()
@@ -184,12 +181,12 @@ async def test_tool_progress() -> None:
     """Test tool progress reporting."""
     collector = NotificationCollector()
 
-    async def message_handler(message: RequestResponder[ServerRequest, ClientResult] | ServerNotification | Exception):
+    async def message_handler(message: IncomingMessage):
         await collector.handle_generic_notification(message)
         if isinstance(message, Exception):  # pragma: no cover
             raise message
 
-    async with Client(tool_progress.mcp, message_handler=message_handler) as client:
+    async with Client(tool_progress.mcp, message_handler=message_handler, mode="legacy") as client:
         # Test progress callback
         progress_updates = []
 
@@ -219,8 +216,8 @@ async def test_tool_progress() -> None:
 
 async def test_sampling() -> None:
     """Test sampling (LLM interaction) functionality."""
-    async with Client(sampling.mcp, sampling_callback=sampling_callback) as client:
-        assert client.initialize_result.capabilities.tools is not None
+    async with Client(sampling.mcp, sampling_callback=sampling_callback, mode="legacy") as client:
+        assert client.server_capabilities.tools is not None
 
         # Test sampling tool
         sampling_result = await client.call_tool("generate_poem", {"topic": "nature"})
@@ -231,7 +228,7 @@ async def test_sampling() -> None:
 
 async def test_elicitation() -> None:
     """Test elicitation (user interaction) functionality."""
-    async with Client(elicitation.mcp, elicitation_callback=elicitation_callback) as client:
+    async with Client(elicitation.mcp, elicitation_callback=elicitation_callback, mode="legacy") as client:
         # Test booking with unavailable date (triggers elicitation)
         booking_result = await client.call_tool(
             "book_table",
@@ -263,12 +260,12 @@ async def test_notifications() -> None:
     """Test notifications and logging functionality."""
     collector = NotificationCollector()
 
-    async def message_handler(message: RequestResponder[ServerRequest, ClientResult] | ServerNotification | Exception):
+    async def message_handler(message: IncomingMessage):
         await collector.handle_generic_notification(message)
         if isinstance(message, Exception):  # pragma: no cover
             raise message
 
-    async with Client(notifications.mcp, message_handler=message_handler) as client:
+    async with Client(notifications.mcp, message_handler=message_handler, mode="legacy") as client:
         # Call tool that generates notifications
         tool_result = await client.call_tool("process_data", {"data": "test_data"})
         assert len(tool_result.content) == 1
@@ -290,8 +287,8 @@ async def test_notifications() -> None:
 async def test_completion() -> None:
     """Test completion (autocomplete) functionality."""
     async with Client(completion.mcp) as client:
-        assert client.initialize_result.capabilities.resources is not None
-        assert client.initialize_result.capabilities.prompts is not None
+        assert client.server_capabilities.resources is not None
+        assert client.server_capabilities.prompts is not None
 
         # Test resource completion
         completion_result = await client.complete(
@@ -351,3 +348,22 @@ async def test_structured_output() -> None:
         assert "sunny" in result_text  # condition
         assert "45" in result_text  # humidity
         assert "5.2" in result_text  # wind_speed
+
+
+@pytest.mark.parametrize(("mode", "keeps_profile"), [("RGB", True), ("CMYK", False)])
+async def test_images_thumbnail_is_a_decodable_png(tmp_path: Path, mode: str, keeps_profile: bool) -> None:
+    """The images example returns a real PNG file under `image/png`, so a client can decode it."""
+    source = tmp_path / "photo.jpg"
+    PILImage.new(mode, (400, 300)).save(source, icc_profile=b"profile")
+
+    async with Client(images.mcp) as client:
+        result = await client.call_tool("create_thumbnail", {"image_path": str(source)})
+
+    assert result.is_error is False
+    [content] = result.content
+    assert isinstance(content, ImageContent)
+    assert content.mime_type == "image/png"
+    thumbnail = PILImage.open(io.BytesIO(base64.b64decode(content.data)))
+    thumbnail.load()  # `open` reads only the header.
+    assert (thumbnail.format, thumbnail.size) == ("PNG", (100, 75))
+    assert ("icc_profile" in thumbnail.info) is keeps_profile

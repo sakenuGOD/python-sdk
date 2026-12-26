@@ -2,8 +2,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Literal
 
-# TODO(Marcelo): We should drop the `RootModel`.
-from pydantic import AnyUrl, BaseModel, Field, RootModel, ValidationError  # noqa: TID251
+from pydantic import AnyUrl, BaseModel, TypeAdapter, ValidationError
 from starlette.datastructures import FormData, QueryParams
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
@@ -20,26 +19,24 @@ from mcp.server.auth.provider import (
 from mcp.shared.auth import InvalidRedirectUriError, InvalidScopeError
 
 logger = logging.getLogger(__name__)
+_ANY_URL_ADAPTER = TypeAdapter(AnyUrl)
 
 
 class AuthorizationRequest(BaseModel):
     # See https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.1
-    client_id: str = Field(..., description="The client ID")
-    redirect_uri: AnyUrl | None = Field(None, description="URL to redirect to after authorization")
+    client_id: str
+    redirect_uri: AnyUrl | None = None
 
     # see OAuthClientMetadata; we only support `code`
-    response_type: Literal["code"] = Field(..., description="Must be 'code' for authorization code flow")
-    code_challenge: str = Field(..., description="PKCE code challenge")
-    code_challenge_method: Literal["S256"] = Field("S256", description="PKCE code challenge method, must be S256")
-    state: str | None = Field(None, description="Optional state parameter")
-    scope: str | None = Field(
-        None,
-        description="Optional scope; if specified, should be a space-separated list of scope strings",
-    )
-    resource: str | None = Field(
-        None,
-        description="RFC 8707 resource indicator - the MCP server this token will be used with",
-    )
+    response_type: Literal["code"]
+    # PKCE (RFC 7636)
+    code_challenge: str
+    code_challenge_method: Literal["S256"] = "S256"
+    state: str | None = None
+    # space-separated list of scopes
+    scope: str | None = None
+    # RFC 8707 resource indicator: the MCP server this token will be used with
+    resource: str | None = None
 
 
 class AuthorizationErrorResponse(BaseModel):
@@ -57,10 +54,6 @@ def best_effort_extract_string(key: str, params: None | FormData | QueryParams) 
     if isinstance(value, str):
         return value
     return None
-
-
-class AnyUrlModel(RootModel[AnyUrl]):
-    root: AnyUrl
 
 
 @dataclass
@@ -107,9 +100,9 @@ class AuthorizationHandler:
                     if params is not None and "redirect_uri" not in params:
                         raw_redirect_uri = None
                     else:
-                        raw_redirect_uri = AnyUrlModel.model_validate(
+                        raw_redirect_uri = _ANY_URL_ADAPTER.validate_python(
                             best_effort_extract_string("redirect_uri", params)
-                        ).root
+                        )
                     redirect_uri = client.validate_redirect_uri(raw_redirect_uri)
                 except (ValidationError, InvalidRedirectUriError):
                     # if the redirect URI is invalid, ignore it & just return the
@@ -117,7 +110,7 @@ class AuthorizationHandler:
                     pass
 
             # the error response MUST contain the state specified by the client, if any
-            if state is None:  # pragma: no cover
+            if state is None:
                 # make last-ditch effort to load state
                 state = best_effort_extract_string("state", params)
 
@@ -187,7 +180,8 @@ class AuthorizationHandler:
 
             # Validate scope - for scope errors, we can redirect
             try:
-                scopes = client.validate_scope(auth_request.scope)
+                # RFC 6749 §3.1: a parameter sent without a value is treated as omitted.
+                scopes = client.validate_scope(auth_request.scope or None)
             except InvalidScopeError as validation_error:
                 # For scope errors, redirect with error parameters
                 return await error_response(
